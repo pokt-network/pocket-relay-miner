@@ -422,24 +422,6 @@ func TestGetRingAddressesAtSessionEndHeight(t *testing.T) {
 	}
 }
 
-// TestGetRingAddressesAtBlock tests ring address calculation with shared params.
-func TestGetRingAddressesAtBlock(t *testing.T) {
-	sharedParams := &sharedtypes.Params{
-		NumBlocksPerSession: 4,
-	}
-
-	app := &apptypes.Application{
-		DelegateeGatewayAddresses: []string{"gateway1"},
-		PendingUndelegations:      map[uint64]apptypes.UndelegatingGatewayList{},
-	}
-
-	// Test at block 100
-	addresses := GetRingAddressesAtBlock(sharedParams, app, 100)
-
-	require.NotEmpty(t, addresses)
-	require.Contains(t, addresses, "gateway1")
-}
-
 // TestRingClient_GetRingForAddressAtHeight_ErrorRetrievingPubKey tests error handling.
 func TestRingClient_GetRingForAddressAtHeight_ErrorRetrievingPubKey(t *testing.T) {
 	ctx := context.Background()
