@@ -17,6 +17,7 @@ import (
 	"github.com/pokt-network/pocket-relay-miner/logging"
 	"github.com/pokt-network/pocket-relay-miner/miner"
 	"github.com/pokt-network/pocket-relay-miner/relayer"
+	"github.com/pokt-network/pocket-relay-miner/storage/pebblestore"
 )
 
 // Sections of a standalone file. The common ones are written once, at the top
@@ -41,6 +42,90 @@ type StorageConfig struct {
 	// SyncInterval bounds what an OS crash can lose (pebblestore). Zero means
 	// the store's default.
 	SyncInterval time.Duration `yaml:"sync_interval,omitempty"`
+	// SweepInterval is how often expired keys are deleted from the store.
+	// Absent means pebblestore.DefaultSweepInterval.
+	SweepInterval Interval `yaml:"sweep_interval,omitempty"`
+	// CompactionInterval is how often the key families the sweep deleted from
+	// are compacted, or "off". Absent means pebblestore.DefaultCompactionInterval.
+	CompactionInterval Interval `yaml:"compaction_interval,omitempty"`
+}
+
+// Bounds of the storage intervals. The floor is for test runs that want
+// several sweeps in minutes; a production store keeps the defaults.
+const (
+	MinSweepInterval   = 10 * time.Second
+	MaxStorageInterval = 24 * time.Hour
+)
+
+// Interval is a duration key that tells an absent key from one set to 0, and
+// reads "off". After ParseConfig, Duration is the value in force.
+type Interval struct {
+	Duration time.Duration
+	Off      bool
+	set      bool
+	line     int
+	raw      string
+	// invalid is why the value is not a duration; resolveIntervals reports it
+	// with the key's name.
+	invalid string
+}
+
+// UnmarshalYAML reads a duration with a unit ("30m") or "off". A bare number
+// is refused: it would be read as nanoseconds.
+func (i *Interval) UnmarshalYAML(n *yaml.Node) error {
+	i.set, i.line, i.raw = true, n.Line, n.Value
+	switch {
+	case n.Kind != yaml.ScalarNode:
+		i.invalid = "is not a duration"
+	case n.Value == "off":
+		i.Off = true
+	case n.Tag == "!!int" || n.Tag == "!!float":
+		i.invalid = "has no unit"
+	default:
+		d, err := time.ParseDuration(n.Value)
+		if err != nil {
+			i.invalid = "is not a duration"
+		}
+		i.Duration = d
+	}
+	return nil
+}
+
+// resolveIntervals applies the defaults and refuses what the store cannot
+// honour: 0, "off" for the sweep, a value out of bounds, and a compaction more
+// often than the sweep that feeds it.
+func (s *StorageConfig) resolveIntervals() error {
+	for _, k := range []struct {
+		name string
+		i    *Interval
+	}{{"sweep_interval", &s.SweepInterval}, {"compaction_interval", &s.CompactionInterval}} {
+		if k.i.invalid != "" {
+			return fmt.Errorf("line %d: storage.%s %q %s: write a duration such as \"30m\"", k.i.line, k.name, k.i.raw, k.i.invalid)
+		}
+	}
+	sweep := &s.SweepInterval
+	switch {
+	case !sweep.set:
+		sweep.Duration = pebblestore.DefaultSweepInterval
+	case sweep.Off:
+		return fmt.Errorf("line %d: storage.sweep_interval cannot be off: expired keys would never be deleted", sweep.line)
+	case sweep.Duration < MinSweepInterval || sweep.Duration > MaxStorageInterval:
+		return fmt.Errorf("line %d: storage.sweep_interval %q is out of range: from %s to %s (default %s)",
+			sweep.line, sweep.raw, MinSweepInterval, MaxStorageInterval, pebblestore.DefaultSweepInterval)
+	}
+	compaction := &s.CompactionInterval
+	switch {
+	case !compaction.set:
+		compaction.Duration = pebblestore.DefaultCompactionInterval
+		if compaction.Duration < sweep.Duration {
+			compaction.Duration = sweep.Duration
+		}
+	case compaction.Off:
+	case compaction.Duration < sweep.Duration || compaction.Duration > MaxStorageInterval:
+		return fmt.Errorf("line %d: storage.compaction_interval %q is out of range: from storage.sweep_interval (%s) to %s, or \"off\" (default %s)",
+			compaction.line, compaction.raw, sweep.Duration, MaxStorageInterval, pebblestore.DefaultCompactionInterval)
+	}
+	return nil
 }
 
 // InspectConfig is the read-only server that shows what the store holds --
@@ -162,6 +247,9 @@ func ParseConfig(data []byte) (*Config, error) {
 	}
 	if storage.Path == "" {
 		return nil, fmt.Errorf("storage.path is required: the directory the embedded store lives in")
+	}
+	if err := storage.resolveIntervals(); err != nil {
+		return nil, err
 	}
 	if inspect.Enabled {
 		if inspect.Addr == "" {

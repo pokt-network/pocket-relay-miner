@@ -209,8 +209,11 @@ func runStandalone(cmd *cobra.Command, _ []string) (err error) {
 	// meter and the registries (kv), the relay queue (broker), and the miner's
 	// sessions and dedup marks (backend). Closed after both sides stopped.
 	db, err := pebblestore.Open(logger, pebblestore.Config{
-		Path:         cfg.Storage.Path,
-		SyncInterval: cfg.Storage.SyncInterval,
+		Path:                cfg.Storage.Path,
+		SyncInterval:        cfg.Storage.SyncInterval,
+		SweepInterval:       cfg.Storage.SweepInterval.Duration,
+		CompactionInterval:  cfg.Storage.CompactionInterval.Duration,
+		ManualCompactionOff: cfg.Storage.CompactionInterval.Off,
 	})
 	if err != nil {
 		return err
@@ -223,6 +226,11 @@ func runStandalone(cmd *cobra.Command, _ []string) (err error) {
 	keyBuilder := redistransport.NewKeyBuilder(cfg.Miner.Redis.Namespace)
 	store := kv.NewPebble(logger, db, keyBuilder)
 	defer func() { _ = store.Close() }()
+	// One sweep loop deletes every expired key in the store, the kv store's
+	// now and the miner's once its backend is built, and a compaction loop
+	// reclaims the disk they free. The store stops both before it closes.
+	db.AddSweeper("kv", store.Sweep)
+	db.StartMaintenance()
 	broker := pebblequeue.NewBroker(logger, db, store, keyBuilder.StreamPrefix())
 	// The store's and the queue's metrics, read at scrape time, on the shared
 	// registry standaloneGatherer serves. Unregistered before the store closes
@@ -237,12 +245,18 @@ func runStandalone(cmd *cobra.Command, _ []string) (err error) {
 		return fmt.Errorf("failed to register the relay queue metrics: %w", err)
 	}
 	defer observability.SharedRegistry.Unregister(queueMetrics)
+	publishMetrics := broker.PublishCollector()
+	if err := observability.SharedRegistry.Register(publishMetrics); err != nil {
+		return fmt.Errorf("failed to register the relay publish metrics: %w", err)
+	}
+	defer observability.SharedRegistry.Unregister(publishMetrics)
 	// The miner builds its backend once it has its config; the inspect server
 	// reads the miner's state through the latest one.
 	var builtBackend atomic.Pointer[miner.PebbleStoreBackend]
 	minerBackend := func(config miner.SupplierManagerConfig) miner.StoreBackend {
 		backend := miner.NewPebbleStoreBackend(logger, db, broker, config)
 		builtBackend.Store(backend)
+		db.AddSweeper("miner", backend.Sweep)
 		return backend
 	}
 	if cfg.Inspect.Enabled {

@@ -479,23 +479,6 @@ func (rc *ringClient) storeRingPoints(key ringPointsCacheKey, points map[string]
 	})
 }
 
-// GetRingAddressesAtBlock returns the active gateway addresses that need to be
-// used to construct the ring in order to validate that the given app should pay for.
-// It takes into account both active delegations and pending undelegations that
-// should still be part of the ring at the given block height.
-// The ring addresses slice is reconstructed by adding back the past delegated
-// gateways that have been undelegated after the target session end height.
-func GetRingAddressesAtBlock(
-	sharedParams *sharedtypes.Params,
-	app *apptypes.Application,
-	blockHeight int64,
-) []string {
-	// Get the target session end height at which we want to get the active delegations.
-	targetSessionEndHeight := uint64(sharedtypes.GetSessionEndHeight(sharedParams, blockHeight))
-
-	return GetRingAddressesAtSessionEndHeight(app, targetSessionEndHeight)
-}
-
 // GetRingAddressesAtSessionEndHeight returns the active gateway addresses that need to be
 // used to construct the ring in order to validate that the given app should pay for relays.
 // It takes into account both active delegations and pending undelegations that

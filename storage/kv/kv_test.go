@@ -303,9 +303,9 @@ func TestPebble_SRemDoesNotListTheSet(t *testing.T) {
 	require.Zero(t, n, "a set left empty is deleted")
 }
 
-// The janitor finds expired keys without the store's lock and deletes them
+// The sweep finds expired keys without the store's lock and deletes them
 // under it, re-reading each first: a key written again in between is kept.
-func TestPebble_TheJanitorKeepsAKeyWrittenAfterItsScan(t *testing.T) {
+func TestPebble_TheSweepKeepsAKeyWrittenAfterItsScan(t *testing.T) {
 	p := newTestPebble(t)
 	ctx := context.Background()
 	now := time.Now()
@@ -326,7 +326,13 @@ func TestPebble_TheJanitorKeepsAKeyWrittenAfterItsScan(t *testing.T) {
 		require.NoError(t, p.Set(ctx, "rewritten", []byte("new"), 0))
 		require.NoError(t, p.SAdd(ctx, "set-rewritten", "b"))
 	}
-	require.NoError(t, p.deleteExpired())
+	swept, err := p.Sweep(now, nil)
+	require.NoError(t, err)
+	require.Len(t, swept, 2)
+	require.Equal(t, familyStrings, swept[0].Family)
+	require.Equal(t, 1, swept[0].Keys, "only the string still expired is counted")
+	require.Equal(t, familySets, swept[1].Family)
+	require.Equal(t, 1, swept[1].Keys, "only the set still expired is counted")
 
 	got, err := p.Get(ctx, "rewritten")
 	require.NoError(t, err)

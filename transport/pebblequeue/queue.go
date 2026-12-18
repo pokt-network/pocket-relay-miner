@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/pokt-network/pocket-relay-miner/logging"
 	"github.com/pokt-network/pocket-relay-miner/storage/kv"
@@ -78,6 +79,11 @@ type Broker struct {
 	// whether a failed store takes writes again; probeInterval apart at most.
 	lastProbe     time.Time
 	probeInterval time.Duration
+
+	// publishSeconds times each publish: the wait for b.mu and the counters'
+	// lock, and the commit, which waits through any write stall of the store.
+	// Unlabelled, so an observation is a few atomic adds on the hot path.
+	publishSeconds prometheus.Histogram
 }
 
 // defaultProbeInterval bounds how often a relayer refusing relays because a
@@ -108,8 +114,19 @@ func NewBroker(logger logging.Logger, store *pebblestore.Store, counters *kv.Peb
 		streams:       make(map[string]*stream),
 		consumers:     make(map[string]*Consumer),
 		probeInterval: defaultProbeInterval,
+		publishSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "ha",
+			Subsystem: "standalone",
+			Name:      "queue_publish_duration_seconds",
+			Help:      "Duration of one relay publish into the standalone queue, from waiting for its locks to the commit; what the store's sweep or compaction would add to the relay path shows here",
+			Buckets:   []float64{0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1},
+		}),
 	}
 }
+
+// PublishCollector exports the duration of each relay publish. Register it
+// only where the broker is the process's queue (standalone mode).
+func (b *Broker) PublishCollector() prometheus.Collector { return b.publishSeconds }
 
 // streamLocked returns the named stream, loading its last ID on first use.
 func (b *Broker) streamLocked(name string) (*stream, error) {
@@ -227,7 +244,9 @@ func (p *Publisher) Publish(_ context.Context, msg *transport.MinedRelayMessage)
 		return ErrClosed
 	}
 
+	start := time.Now()
 	st, err := p.b.publish(name, data)
+	p.b.publishSeconds.Observe(time.Since(start).Seconds())
 	if err != nil {
 		return err
 	}

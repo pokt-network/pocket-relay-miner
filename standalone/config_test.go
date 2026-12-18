@@ -1,16 +1,20 @@
 package standalone
 
 import (
+	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/pokt-network/pocket-relay-miner/miner"
 	"github.com/pokt-network/pocket-relay-miner/relayer"
+	"github.com/pokt-network/pocket-relay-miner/storage/pebblestore"
 )
 
 // The common sections, written once in a standalone file and once per side in
@@ -213,4 +217,93 @@ func TestParseConfig_InspectIsOffByDefaultAndLoopbackOnly(t *testing.T) {
 		require.Contains(t, err.Error(), "inspect.addr", addr)
 	}
 	require.Empty(t, cfg.Warnings(), "inspect is a known section")
+}
+
+// storageWith is a standalone file whose storage section adds lines.
+func storageWith(lines string) []byte {
+	return []byte(commonYAML + storageYAML + lines +
+		"relayer:\n" + indent(relayerOnlyYAML) + "miner:\n" + indent(minerOnlyYAML))
+}
+
+// The sweep runs every 30 minutes and the compaction every hour unless the
+// file says otherwise; "off" turns only the manual compaction off.
+func TestParseConfig_StorageIntervalsHaveDefaultsAndBounds(t *testing.T) {
+	cfg, err := ParseConfig(storageWith(""))
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Minute, cfg.Storage.SweepInterval.Duration)
+	require.Equal(t, time.Hour, cfg.Storage.CompactionInterval.Duration)
+	require.False(t, cfg.Storage.CompactionInterval.Off)
+	require.Equal(t, pebblestore.DefaultSweepInterval, cfg.Storage.SweepInterval.Duration, "the store's own default")
+	require.Equal(t, pebblestore.DefaultCompactionInterval, cfg.Storage.CompactionInterval.Duration, "the store's own default")
+
+	cfg, err = ParseConfig(storageWith("  sweep_interval: \"10s\"\n  compaction_interval: \"24h\"\n"))
+	require.NoError(t, err)
+	require.Equal(t, 10*time.Second, cfg.Storage.SweepInterval.Duration)
+	require.Equal(t, 24*time.Hour, cfg.Storage.CompactionInterval.Duration)
+
+	cfg, err = ParseConfig(storageWith("  compaction_interval: \"off\"\n"))
+	require.NoError(t, err)
+	require.True(t, cfg.Storage.CompactionInterval.Off)
+	require.Empty(t, cfg.Warnings(), "both keys are known")
+
+	cfg, err = ParseConfig(storageWith("  sweep_interval: \"2h\"\n"))
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Hour, cfg.Storage.CompactionInterval.Duration, "an absent compaction interval never runs more often than the sweep")
+
+	for _, lines := range []string{
+		"  sweep_interval: 0\n",
+		"  sweep_interval: \"0s\"\n",
+		"  sweep_interval: 30\n",
+		"  sweep_interval: \"9s\"\n",
+		"  sweep_interval: \"25h\"\n",
+		"  sweep_interval: \"off\"\n",
+		"  sweep_interval: \"soon\"\n",
+		"  compaction_interval: 0\n",
+		"  compaction_interval: \"0s\"\n",
+		"  compaction_interval: \"25h\"\n",
+		"  sweep_interval: \"1h\"\n  compaction_interval: \"30m\"\n",
+	} {
+		_, err := ParseConfig(storageWith(lines))
+		require.Error(t, err, lines)
+		require.Contains(t, err.Error(), "_interval", lines)
+	}
+}
+
+// The schema and the example files are what an operator reads to learn the
+// storage intervals' defaults; they must say what the code does.
+func TestStorageIntervals_SchemaAndExamplesMatchTheCode(t *testing.T) {
+	data, err := os.ReadFile("../config.standalone.schema.yaml")
+	require.NoError(t, err)
+	var doc struct {
+		Properties struct {
+			Storage struct {
+				Properties map[string]struct {
+					Default string `yaml:"default"`
+				} `yaml:"properties"`
+			} `yaml:"storage"`
+		} `yaml:"properties"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &doc))
+	for key, want := range map[string]time.Duration{
+		"sweep_interval":      pebblestore.DefaultSweepInterval,
+		"compaction_interval": pebblestore.DefaultCompactionInterval,
+	} {
+		got, err := time.ParseDuration(doc.Properties.Storage.Properties[key].Default)
+		require.NoError(t, err, "config.standalone.schema.yaml declares no duration default for storage.%s", key)
+		require.Equal(t, want, got, "config.standalone.schema.yaml advertises a storage.%s default the store does not use", key)
+	}
+
+	for _, path := range []string{
+		"../config.standalone.example.yaml",
+		"../examples/docker-compose/config/standalone.yaml",
+		"../examples/host/standalone.yaml",
+	} {
+		cfg, err := LoadConfig(path)
+		require.NoError(t, err, path)
+		require.Empty(t, cfg.Warnings(), path)
+		require.Equal(t, pebblestore.DefaultSweepInterval, cfg.Storage.SweepInterval.Duration, path)
+		require.Equal(t, pebblestore.DefaultCompactionInterval, cfg.Storage.CompactionInterval.Duration, path)
+		require.True(t, cfg.Storage.SweepInterval.set && cfg.Storage.CompactionInterval.set,
+			"%s writes both keys, so an operator sees them", path)
+	}
 }

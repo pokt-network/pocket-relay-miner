@@ -310,33 +310,6 @@ func (s *pebbleSMSTStore) sessionsWithNodes(_ context.Context) ([]string, error)
 	return sessions, errors.Join(iter.Error(), iter.Close())
 }
 
-// sweepSMSTLocked deletes the session-tree records past their expiry, and the
-// nodes of every tree whose nodes' TTL ran out. Part of the backend's sweep;
-// the caller holds b.mu.
-func (b *PebbleStoreBackend) sweepSMSTLocked(batch *pebble.Batch, now time.Time) (int, error) {
-	prefix := []byte(pebbleSMSTRecordPrefix)
-	iter, err := b.store.DB().NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: keyUpperBound(prefix)})
-	if err != nil {
-		return 0, err
-	}
-	found := 0
-	for valid := iter.First(); valid; valid = iter.Next() {
-		if _, _, expired, decErr := kv.DecodeValue(iter.Value(), now); decErr != nil || !expired {
-			continue
-		}
-		key := iter.Key()
-		_ = batch.Delete(append([]byte(nil), key...), nil)
-		found++
-		if key[len(key)-1] == byte('0'+smstNodes) {
-			// key is smstr\x00<supplier>\x00<session>\x00<record>.
-			session := key[len(prefix) : len(key)-1]
-			nodes := append([]byte(pebbleSMSTNodesPrefix), session...)
-			_ = batch.DeleteRange(nodes, keyUpperBound(nodes), nil)
-		}
-	}
-	return found, errors.Join(iter.Error(), iter.Close())
-}
-
 // pebbleNodes is one session tree's nodes in the embedded store.
 type pebbleNodes struct {
 	s         *pebbleSMSTStore

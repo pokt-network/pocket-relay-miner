@@ -198,9 +198,8 @@ func TestPebbleSMSTStore_TheSweepDeletesExpiredNodesAndRecords(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, exists, "expired nodes read as absent before the sweep")
 
-	h.backend.mu.Lock()
-	require.NoError(t, h.backend.sweepLocked(time.Now(), time.Hour))
-	h.backend.mu.Unlock()
+	_, err = h.backend.Sweep(time.Now(), nil)
+	require.NoError(t, err)
 
 	require.Zero(t, h.count(store.nodesPrefix("old")), "the expired nodes are deleted")
 	require.Zero(t, h.count([]byte(pebbleSMSTRecordPrefix+store.sessionPart("old"))), "and their records")

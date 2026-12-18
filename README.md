@@ -136,7 +136,7 @@ every change.
 | I want to... | Read |
 |---|---|
 | see every key, its default and why to change it | high availability: [config.relayer.example.yaml](config.relayer.example.yaml), [config.miner.example.yaml](config.miner.example.yaml); standalone: [config.standalone.example.yaml](config.standalone.example.yaml) |
-| check a config against its schema | [config.relayer.schema.yaml](config.relayer.schema.yaml), [config.miner.schema.yaml](config.miner.schema.yaml), and `pocket-relay-miner relayer\|miner validate --config <file>` |
+| check a config against its schema | [config.relayer.schema.yaml](config.relayer.schema.yaml), [config.miner.schema.yaml](config.miner.schema.yaml), [config.standalone.schema.yaml](config.standalone.schema.yaml), and `pocket-relay-miner relayer\|miner\|standalone validate --config <file>` |
 | set up Redis (high-availability mode) | [config.redis.example.conf](config.redis.example.conf) |
 | set up supplier keys | [docs/SUPPLIER_KEYS.md](docs/SUPPLIER_KEYS.md) |
 | start from a minimal config that works | [examples/docker-compose/config/](examples/docker-compose/config/), [examples/host/](examples/host/) |

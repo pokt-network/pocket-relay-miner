@@ -47,10 +47,14 @@ load.
 
 ## Config
 
-Start from [config.standalone.example.yaml](../config.standalone.example.yaml).
+Start from [config.standalone.example.yaml](../config.standalone.example.yaml);
+[config.standalone.schema.yaml](../config.standalone.schema.yaml) describes its
+top-level sections.
 
 - At the top level, once: `pocket_node`, `keys`, `logging`, `metrics`, `pprof`,
-  and `storage` (the embedded store: `path`, required, and `sync_interval`).
+  and `storage` (the embedded store: `path`, required, `sync_interval`,
+  `sweep_interval` and `compaction_interval`; see
+  [Expired data and disk space](#expired-data-and-disk-space)).
   There is no `redis` section: writing one is an error.
 - Under `relayer:`: every other key of
   [config.relayer.example.yaml](../config.relayer.example.yaml), with the same
@@ -98,6 +102,49 @@ tracking. Keep it on local disk.
 - A standalone process is its own leader and holds every supplier its keys
   name; it shares them with no other process. Run one process per set of
   supplier keys: two would each serve and claim the same suppliers.
+
+### Expired data and disk space
+
+Sessions, dedup marks, session trees, the relay meter's counters and the
+caches expire as their Redis keys do in high-availability mode. Expired data is
+never read; it is deleted from the store by a sweep, and its disk comes back
+when the store compacts what the sweep deleted.
+
+```yaml
+storage:
+  path: "/data/pocket-relay-miner"
+  sweep_interval: "30m"        # the default; from "10s" to "24h"
+  compaction_interval: "1h"    # the default; from sweep_interval to "24h", or "off"
+```
+
+- `sweep_interval` (default 30 minutes): how often every expired key in the
+  store is deleted. The process also sweeps once at start, so what expired
+  while it was down does not wait for the first interval. A sweep finds expired
+  keys without taking any lock and deletes them in small chunks, so the miner
+  and the relay path wait for one chunk at most.
+- `compaction_interval` (default 1 hour): how often the store compacts the key
+  families the sweep deleted from since the last compaction, one family at a
+  time; an interval in which nothing was swept compacts nothing. It is skipped
+  while the store is still compacting recent writes (level 0 under pressure)
+  and tried again on the next interval. There is no rate limit in bytes per
+  second: the setting is how often, not how fast.
+- `compaction_interval: "off"` leaves the space to the store's own
+  compactions, which are driven by writes. A busy store reclaims it that way;
+  a quiet one may never reclaim it.
+- Disk freed by expired data comes back within the data's TTL (2 hours for a
+  session by default) plus `sweep_interval` plus `compaction_interval`. A
+  deletion alone takes no disk back: the store writes a deletion marker beside
+  the data, and both go when a compaction rewrites them.
+- The store's metrics show it: `ha_standalone_store_sweeps_total`,
+  `ha_standalone_store_swept_keys_total{family}`,
+  `ha_standalone_store_sweep_lock_hold_seconds`,
+  `ha_standalone_store_compaction_runs_total{result}` (one per
+  `compaction_interval`),
+  `ha_standalone_store_manual_compactions_total{result}` (one per family),
+  `ha_standalone_store_family_disk_bytes{family}`,
+  `ha_standalone_store_write_stalls_total` and
+  `ha_standalone_queue_publish_duration_seconds`. A write stall delays every
+  write, relays included; it should stay at 0.
 
 ### Inspecting the store
 

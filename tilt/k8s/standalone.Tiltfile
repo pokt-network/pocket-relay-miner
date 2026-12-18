@@ -67,7 +67,10 @@ def generate_standalone_config(config):
 
     # On the volume mounted at /data: a pod restart keeps the relays not yet
     # claimed and the trees of sessions not yet proved.
-    out["storage"] = {"path": "/data/store"}
+    # Sweep and compaction far more often than their defaults (30m and 1h), and
+    # not equal to them: the live gate reads the intervals back from this file
+    # and counts sweeps and compactions over a run of tens of minutes.
+    out["storage"] = {"path": "/data/store", "sweep_interval": "1m", "compaction_interval": "3m"}
     # The read-only inspect server: the live gate and `standalone inspect`
     # read the store through it, as they read Redis in high-availability mode.
     # Loopback in the pod; reached through the port forward below.

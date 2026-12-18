@@ -47,6 +47,13 @@ pprof:
 storage:
   path: "/data/pocket-relay-miner"
   sync_interval: "1s"
+  # How often expired data (sessions, dedup marks, session trees, meter
+  # counters, caches) is deleted. From "10s" to "24h".
+  sweep_interval: "30m"
+  # How often the store compacts what the sweep deleted, to give its disk
+  # back: from sweep_interval to "24h", or "off" to leave it to the store's
+  # own compactions, which a quiet store may never run.
+  compaction_interval: "1h"
 
 # A read-only server for `pocket-relay-miner standalone inspect`: no other
 # process can open the store while this one runs. Loopback only.
