@@ -537,6 +537,52 @@ if [ -z "$load_start_height" ]; then
     gate_verdict "live"
 fi
 
+# The three-state read the deadline block below explains: ABSENT, UNREADABLE
+# and a value are never the same 0.
+prom_scalar() {
+    # <query> -> the value, or ABSENT (no series), or UNREADABLE (no answer).
+    local q="$1" body rows
+    body="$(curl -fsS --max-time 5 --get "${PROMETHEUS_URL}/api/v1/query" \
+        --data-urlencode "query=$q" 2>/dev/null)" || { printf 'UNREADABLE'; return 0; }
+    printf '%s' "$body" | jq -e '.status == "success"' >/dev/null 2>&1 ||
+        { printf 'UNREADABLE'; return 0; }
+    rows="$(printf '%s' "$body" | jq -r '.data.result | length' 2>/dev/null)" ||
+        { printf 'UNREADABLE'; return 0; }
+    [ "${rows:-0}" -eq 0 ] 2>/dev/null && { printf 'ABSENT'; return 0; }
+    printf '%s' "$body" | jq -r '.data.result[0].value[1] // "UNREADABLE"' 2>/dev/null ||
+        printf 'UNREADABLE'
+}
+
+# --- The embedded store's sweep and compaction, T0 (standalone) ---------------
+#
+# Expired data is deleted by a periodic sweep and its disk reclaimed by a paced
+# manual compaction. Tilt sets both intervals far below their defaults; the
+# counts over this run are compared with what those intervals allow. Read here,
+# before the load, and again once settlement is final.
+# Counters born on first use (swept keys, compaction runs, refusals) read
+# ABSENT until then, which is 0; only UNREADABLE is not a value.
+store_metric() {
+    local v
+    v="$(prom_scalar "sum(${1})")"
+    [ "$v" = ABSENT ] && v=0
+    printf '%s\n' "$v"
+}
+if [ "$relay_miner_mode" = standalone ]; then
+    # Monotonic seconds, the clock the store's tickers count: a host's wall
+    # clock can be slewed (measured on a WSL2 host: 56.2 s per 60 s), which
+    # read as three sweeps too many over a 38-minute window.
+    store_t0="$(awk '{print int($1)}' /proc/uptime)"
+    store_sweeps_t0="$(store_metric 'ha_standalone_store_sweeps_total{sweeper="miner"}')"
+    store_compaction_runs_t0="$(store_metric 'ha_standalone_store_compaction_runs_total')"
+    store_swept_t0="$(store_metric 'ha_standalone_store_swept_keys_total')"
+    store_compacted_t0="$(store_metric 'ha_standalone_store_compaction_runs_total{result="compacted"}')"
+    store_stalls_t0="$(store_metric 'ha_standalone_store_write_stalls_total')"
+    store_saturated_t0="$(store_metric 'ha_relayer_relays_rejected_total{reason="storage_saturated"}')"
+    # Pod UID and restart count: a restarted container and a replaced pod both
+    # start the counters again.
+    store_pods_t0="$(kubectl get pods -l app=standalone -o jsonpath='{range .items[*]}{.metadata.uid}:{.status.containerStatuses[0].restartCount}{"\n"}{end}' 2>/dev/null | sort | tr '\n' ' ')"
+fi
+
 # Per-service expectation ledger: "mode service sent exact" per line. `exact`
 # marks transports whose accounting model is pinned (one request signs one
 # fresh relay, so served == billed). stream and cometbft are asserted as >=1
@@ -1165,6 +1211,113 @@ else
     gate_pass "no sdk/code=18 rejections; busiest supplier broadcast ${broadcast_delta} transactions this run"
 fi
 
+# --- The embedded store's sweep and compaction, T1 (standalone) ---------------
+#
+# Counted against the intervals in the rendered config, never against the
+# defaults: each loop ticks once per interval, so over W seconds a loop runs
+# W/I times, give or take one for where the run started in the period and one
+# for the scrape interval. A sweep that ran because the process restarted
+# would inflate the count, so a restart fails first. Each compaction tick
+# counts one run, whatever it found (compacted, nothing_swept, skipped_l0).
+# The disk reclaim itself is proven by a unit test on a real store: this run
+# deletes too little to read a drop off the disk. Its estimate is reported.
+store_interval_seconds() {
+    kubectl get configmap "$(gate_side_configmap standalone miner)" -o jsonpath='{.data.config\.yaml}' 2>/dev/null |
+        python3 -c 'import re,sys,yaml
+v=str(((yaml.safe_load(sys.stdin) or {}).get("storage") or {}).get(sys.argv[1], ""))
+m={"s":1,"m":60,"h":3600}
+print(sum(int(n)*m[u] for n,u in re.findall(r"(\d+)([smh])", v)) if re.fullmatch(r"(\d+[smh])+", v) else "")' "$1"
+}
+# store_count_within <label> <runs> <window> <interval> -- pass when runs is
+# within window/interval, plus or minus 2.
+store_count_within() {
+    local expected
+    expected=$(($3 / $4))
+    if [ "$2" -ge $((expected - 2)) ] && [ "$2" -le $((expected + 2)) ]; then
+        gate_pass "$1: ${2} runs in ${3}s at one per ${4}s (expected ${expected} +-2)"
+    else
+        gate_fail "$1: ${2} runs in ${3}s at one per ${4}s, expected ${expected} +-2 -- the interval is not the configured one"
+    fi
+}
+if [ "$relay_miner_mode" = standalone ]; then
+    gate_step "assert: the embedded store sweeps and compacts on its configured intervals"
+    store_window=$(($(awk '{print int($1)}' /proc/uptime) - store_t0))
+    sweep_s="$(store_interval_seconds sweep_interval)"
+    compaction_s="$(store_interval_seconds compaction_interval)"
+    store_pods_t1="$(kubectl get pods -l app=standalone -o jsonpath='{range .items[*]}{.metadata.uid}:{.status.containerStatuses[0].restartCount}{"\n"}{end}' 2>/dev/null | sort | tr '\n' ' ')"
+    store_reads_ok=1
+    for v in "$store_sweeps_t0" "$store_compaction_runs_t0" "$store_swept_t0" "$store_stalls_t0" "$store_saturated_t0" "$store_compacted_t0"; do
+        [ "$v" = UNREADABLE ] && store_reads_ok=0
+    done
+    if [ -z "$sweep_s" ] || [ -z "$compaction_s" ]; then
+        gate_fail "storage.sweep_interval or storage.compaction_interval not read from the rendered standalone config (got '${sweep_s}', '${compaction_s}'): the counts below would compare against nothing"
+    elif [ "$store_reads_ok" -ne 1 ]; then
+        gate_fail "the store's metrics were not readable before the load (sweeps=${store_sweeps_t0} runs=${store_compaction_runs_t0} swept=${store_swept_t0} stalls=${store_stalls_t0} storage_saturated=${store_saturated_t0} compacted=${store_compacted_t0})"
+    elif [ -z "$store_pods_t0" ] || [ "$store_pods_t1" != "$store_pods_t0" ]; then
+        gate_fail "the standalone pod restarted or was replaced during the run (uid:restarts '${store_pods_t0}' -> '${store_pods_t1}'): its counters started again, so the counts would not measure the interval"
+    else
+        gate_pass "no standalone restart during the ${store_window}s window"
+        sweeps_t1="$(store_metric 'ha_standalone_store_sweeps_total{sweeper="miner"}')"
+        runs_t1="$(store_metric 'ha_standalone_store_compaction_runs_total')"
+        swept_t1="$(store_metric 'ha_standalone_store_swept_keys_total')"
+        stalls_t1="$(store_metric 'ha_standalone_store_write_stalls_total')"
+        saturated_t1="$(store_metric 'ha_relayer_relays_rejected_total{reason="storage_saturated"}')"
+        store_count_within "sweeps (miner)" "$(awk -v a="$sweeps_t1" -v b="$store_sweeps_t0" 'BEGIN{printf "%d", a-b}')" "$store_window" "$sweep_s"
+        store_count_within "compaction runs" "$(awk -v a="$runs_t1" -v b="$store_compaction_runs_t0" 'BEGIN{printf "%d", a-b}')" "$store_window" "$compaction_s"
+        swept_delta="$(awk -v a="$swept_t1" -v b="$store_swept_t0" 'BEGIN{printf "%d", a-b}')"
+        # Only what was swept one compaction interval (plus a scrape) before
+        # T1 must have been compacted by now: a later sweep's compaction may
+        # not have ticked yet.
+        swept_early="$(store_metric "ha_standalone_store_swept_keys_total offset $((compaction_s + 30))s")"
+        swept_early_delta="$(awk -v a="$swept_early" -v b="$store_swept_t0" 'BEGIN{d=a-b; printf "%d", (d>0?d:0)}')"
+        if [ "$swept_t1" = UNREADABLE ] || [ "$swept_early" = UNREADABLE ]; then
+            gate_fail "swept keys: UNREADABLE at T1 (${swept_t1}, ${swept_early} one compaction interval earlier)"
+        elif [ "$swept_delta" -gt 0 ] && [ "$swept_early_delta" -eq 0 ]; then
+            gate_pass "the sweep deleted ${swept_delta} expired keys during the run"
+            gate_exercised coverage store_swept_keys "$swept_delta"
+            gate_nothing_measured "every deletion of this run fell within the last compaction interval: the compaction that follows a sweep was NOT exercised"
+        elif [ "$swept_delta" -gt 0 ]; then
+            gate_pass "the sweep deleted ${swept_delta} expired keys during the run"
+            gate_exercised coverage store_swept_keys "$swept_delta"
+            # T1 - T0, not increase(): a series born inside the window has no
+            # earlier sample, and increase() would read its first compaction as 0.
+            compacted_t1="$(store_metric 'ha_standalone_store_compaction_runs_total{result="compacted"}')"
+            case "$compacted_t1" in
+            UNREADABLE) gate_fail "compactions after a sweep that deleted keys: ${compacted_t1}" ;;
+            *) compacted="$(awk -v a="$compacted_t1" -v b="$store_compacted_t0" 'BEGIN{printf "%d", a-b}')"
+                if [ "$compacted" -ge 1 ]; then
+                    gate_pass "a compaction ran after the sweep deleted keys (${compacted} runs compacted)"
+                else
+                    gate_fail "the sweep deleted ${swept_early_delta} keys more than one compaction interval before the end and no compaction run compacted them"
+                fi ;;
+            esac
+        else
+            gate_nothing_measured "the sweep deleted no expired key during the run (swept ${store_swept_t0} -> ${swept_t1}): nothing had expired yet, so the delete and compaction path was NOT exercised"
+        fi
+        case "$stalls_t1" in
+        UNREADABLE) gate_fail "write stalls of the embedded store: ${stalls_t1}" ;;
+        *) stalls_delta="$(awk -v a="$stalls_t1" -v b="$store_stalls_t0" 'BEGIN{printf "%d", a-b}')"
+            if [ "$stalls_delta" -eq 0 ]; then
+                gate_pass "no write stall of the embedded store during the run"
+            else
+                gate_fail "${stalls_delta} write stall(s) of the embedded store during the run: every commit, relay publishes included, waited"
+            fi ;;
+        esac
+        saturated_delta="$(awk -v a="$saturated_t1" -v b="$store_saturated_t0" 'BEGIN{printf "%d", a-b}')"
+        if [ "$saturated_t1" = UNREADABLE ]; then
+            gate_fail "storage_saturated rejections: UNREADABLE"
+        elif [ "$saturated_delta" -eq 0 ]; then
+            gate_pass "no relay refused as storage_saturated during the run"
+        else
+            gate_fail "${saturated_delta} relay(s) refused as storage_saturated during the run"
+        fi
+        printf '  report: publish p99 %ss over the run; swept family disk %s\n' \
+            "$(prom_scalar "histogram_quantile(0.99, sum by (le) (rate(ha_standalone_queue_publish_duration_seconds_bucket[${store_window}s])))")" \
+            "$(curl -fsS --max-time 5 --get "${PROMETHEUS_URL}/api/v1/query" --data-urlencode 'query=ha_standalone_store_family_disk_bytes' 2>/dev/null |
+                jq -r '[.data.result[]? | "\(.metric.family)=\(.value[1])"] | join(" ")' 2>/dev/null)"
+    fi
+fi
+
 # --- The transaction DEADLINE, and who decided it ----------------------------
 #
 # WHY THIS BLOCK EXISTS. Four commits changed how a claim/proof transaction
@@ -1183,19 +1336,7 @@ fi
 # published-series guard), so they are not defects today -- but this block adds
 # assertions whose healthy value IS zero, and a zero that cannot be told from a
 # dead instrument is exactly the false green the nonce check documents above.
-prom_scalar() {
-    # <query> -> the value, or ABSENT (no series), or UNREADABLE (no answer).
-    local q="$1" body rows
-    body="$(curl -fsS --max-time 5 --get "${PROMETHEUS_URL}/api/v1/query" \
-        --data-urlencode "query=$q" 2>/dev/null)" || { printf 'UNREADABLE'; return 0; }
-    printf '%s' "$body" | jq -e '.status == "success"' >/dev/null 2>&1 ||
-        { printf 'UNREADABLE'; return 0; }
-    rows="$(printf '%s' "$body" | jq -r '.data.result | length' 2>/dev/null)" ||
-        { printf 'UNREADABLE'; return 0; }
-    [ "${rows:-0}" -eq 0 ] 2>/dev/null && { printf 'ABSENT'; return 0; }
-    printf '%s' "$body" | jq -r '.data.result[0].value[1] // "UNREADABLE"' 2>/dev/null ||
-        printf 'UNREADABLE'
-}
+# prom_scalar is defined before the embedded store's first reads, above.
 
 # assert_timeout_regime_per_phase asserts that each phase's broadcasts follow
 # ITS OWN derived regime, not a single expectation shared across phases. A

@@ -273,13 +273,20 @@ func requireStandalone(t *testing.T, res *Result, tree string) {
 }
 
 // requireInspect: the standalone process serves its inspect server on loopback,
-// and Tilt forwards that port, so the live gate reads the session states.
+// and Tilt forwards that port, so the live gate reads the session states; and
+// it sweeps and compacts on the short intervals the live gate counts.
 func requireInspect(t *testing.T, res *Result) {
 	t.Helper()
 	text, _ := dig(objects(res, "ConfigMap")["standalone-config"], "data", "config.yaml").(string)
 	var cfg map[string]any
 	if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {
 		t.Fatalf("standalone-config: %v", err)
+	}
+	// The live gate counts sweeps and compactions against these intervals; a
+	// default would give one or none per run.
+	storage, _ := cfg["storage"].(map[string]any)
+	if storage["sweep_interval"] != "1m" || storage["compaction_interval"] != "3m" {
+		t.Fatalf("standalone storage = %v, want sweep_interval 1m and compaction_interval 3m: the live gate counts both", storage)
 	}
 	inspect, _ := cfg["inspect"].(map[string]any)
 	if inspect["enabled"] != true || inspect["addr"] != "127.0.0.1:9094" {
