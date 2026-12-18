@@ -38,6 +38,13 @@ keys:
 # than 1 GiB free.
 storage:
   path: "/home/pocket/.pocket-relay-miner/data"
+  # How often expired data (sessions, dedup marks, session trees, meter
+  # counters, caches) is deleted. From "10s" to "24h".
+  sweep_interval: "30m"
+  # How often the store compacts what the sweep deleted, to give its disk
+  # back: from sweep_interval to "24h", or "off" to leave it to the store's
+  # own compactions, which a quiet store may never run.
+  compaction_interval: "1h"
 
 # Prometheus metrics of both sides, and GET /health for the container
 # healthcheck.

@@ -254,12 +254,11 @@ func TestPebbleSessionStore_ATxHashSurvivesAnOSCrash(t *testing.T) {
 	require.Nil(t, after, "control: a write with no tx hash is not fsynced, so the crash took it")
 }
 
-// What no supplier's scan reaches is swept by any scan: an expired session of
-// a supplier no longer served, and the expired marks of a session that has no
-// snapshot. Live state is kept.
-func TestPebbleBackend_AScanSweepsWhatNoSupplierScanReaches(t *testing.T) {
-	h, s := newPebbleSessions(t)
-	ctx := context.Background()
+// What no supplier's scan reaches is deleted by the sweep: an expired session
+// of a supplier no longer served, and the expired marks of a session that has
+// no snapshot. Live state is kept.
+func TestPebbleBackend_TheSweepDeletesWhatNoSupplierScanReaches(t *testing.T) {
+	h, _ := newPebbleSessions(t)
 	gone := h.backend.sessionStore("pokt1removed").(*pebbleSessionStore)
 	old := time.Now().Add(-gone.ttl - time.Minute)
 	h.backend.mu.Lock()
@@ -274,8 +273,10 @@ func TestPebbleBackend_AScanSweepsWhatNoSupplierScanReaches(t *testing.T) {
 	h.backend.mu.Unlock()
 	require.Equal(t, int64(1), h.marked("orphan"), "premise: the orphan's mark is stored")
 
-	_, err := s.GetBySupplier(ctx)
+	swept, err := h.backend.Sweep(time.Now(), nil)
 	require.NoError(t, err)
+	require.Equal(t, []int{1, 2, 0}, []int{swept[0].Keys, swept[1].Keys, swept[2].Keys},
+		"one session, and the marks of two sessions (the stale one's and the orphan's)")
 
 	require.Zero(t, h.count([]byte(pebbleSessionPrefix+"pokt1removed\x00")), "the removed supplier's expired session")
 	require.Zero(t, h.marked("stale"))

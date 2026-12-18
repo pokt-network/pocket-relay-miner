@@ -1,0 +1,88 @@
+$schema: http://json-schema.org/draft-07/schema#
+title: Pocket RelayMiner Standalone Configuration
+description: >-
+  Configuration schema for `pocket-relay-miner standalone`: the relayer and the
+  miner in one process, their state in an embedded store on local disk. The
+  common sections are written once at the top level; relayer: and miner: hold
+  what only that side reads, with the keys of config.relayer.schema.yaml and
+  config.miner.schema.yaml. There is no redis section.
+type: object
+required:
+  - storage
+  - relayer
+  - miner
+additionalProperties: false
+
+properties:
+  pocket_node:
+    type: object
+    description: The full node both sides use, as in config.miner.schema.yaml.
+  keys:
+    type: object
+    description: The supplier keys both sides use, as in config.miner.schema.yaml.
+  logging:
+    type: object
+    description: Logging of the process, as in config.miner.schema.yaml.
+  metrics:
+    type: object
+    description: The process's one metrics server, as in config.miner.schema.yaml.
+  pprof:
+    type: object
+    description: The process's one pprof server, as in config.miner.schema.yaml.
+
+  storage:
+    type: object
+    description: The embedded store everything the process keeps lives in.
+    required:
+      - path
+    additionalProperties: false
+    properties:
+      path:
+        type: string
+        minLength: 1
+        description: Directory of the store, on local disk.
+      sync_interval:
+        type: string
+        default: "1s"
+        description: >-
+          How often the store's log is synced to disk while there were writes:
+          what an operating system crash or a power loss can lose.
+      sweep_interval:
+        type: string
+        default: "30m"
+        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+        description: >-
+          How often every expired key in the store (sessions, dedup marks,
+          session trees, meter counters, caches) is deleted. A duration from
+          "10s" to "24h". The process also sweeps once at start.
+      compaction_interval:
+        type: string
+        default: "1h"
+        pattern: ^(off|([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+)$
+        description: >-
+          How often the store compacts the key families the sweep deleted from,
+          to give their disk back; skipped when nothing was swept. A duration
+          from sweep_interval to "24h", or "off" to leave the space to the
+          store's own compactions, which a quiet store may never run. Freed
+          disk comes back within the data's TTL plus sweep_interval plus
+          compaction_interval.
+
+  inspect:
+    type: object
+    description: The read-only inspect server for `pocket-relay-miner standalone inspect`.
+    additionalProperties: false
+    properties:
+      enabled:
+        type: boolean
+        default: false
+      addr:
+        type: string
+        default: "127.0.0.1:9094"
+        description: A loopback host:port; any other host is refused.
+
+  relayer:
+    type: object
+    description: The relayer side, with the keys of config.relayer.schema.yaml other than the common sections above.
+  miner:
+    type: object
+    description: The miner side, with the keys of config.miner.schema.yaml other than the common sections above.

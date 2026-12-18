@@ -24,15 +24,11 @@ const (
 	setMetaPrefix = "kvsx\x00" // kvsx\x00<key> -> <expiry ms BE8>
 )
 
-// janitorInterval is how often expired keys are deleted. Expiry is checked on
-// every read too, so the janitor only frees space.
-const janitorInterval = time.Minute
-
 // Pebble is the Store over the embedded store, with pub/sub delivered inside
 // the process.
 //
 // One mutex serializes every write, and every read that a write depends on
-// (SetNX, CompareAndDelete, SetKeepTTL, Expire, the janitor), which is what
+// (SetNX, CompareAndDelete, SetKeepTTL, Expire, the sweep), which is what
 // Redis's single thread gave them: a write never lands between another's read
 // and its write.
 type Pebble struct {
@@ -41,52 +37,28 @@ type Pebble struct {
 	logger logging.Logger
 	bus    *Bus
 
-	mu       sync.Mutex
-	stop     chan struct{}
-	stopOnce sync.Once
-	wg       sync.WaitGroup
-	now      func() time.Time
-	// beforeExpiredDelete runs between the janitor's scan and its deletes; a
-	// test sets it before calling deleteExpired.
+	mu  sync.Mutex
+	now func() time.Time
+	// beforeExpiredDelete runs between the sweep's scan and its deletes; a
+	// test sets it before calling Sweep.
 	beforeExpiredDelete func()
 }
 
-// NewPebble returns the Store over store, with its keys built by kb, and
-// starts the janitor that deletes expired keys. Close stops it.
+// NewPebble returns the Store over store, with its keys built by kb. Expiry
+// is checked on every read; Sweep frees the space of expired keys, run by the
+// store's sweep loop once the process registers it (AddSweeper).
 func NewPebble(logger logging.Logger, store *pebblestore.Store, kb *redisutil.KeyBuilder) *Pebble {
-	p := &Pebble{
+	return &Pebble{
 		store:  store,
 		kb:     kb,
 		logger: logging.ForComponent(logger, "kv_pebble"),
 		bus:    NewBus(logger),
-		stop:   make(chan struct{}),
 		now:    time.Now,
 	}
-	p.wg.Add(1)
-	go logging.RecoverGoRoutine(p.logger, "kv_pebble_janitor", func(context.Context) {
-		defer p.wg.Done()
-		ticker := time.NewTicker(janitorInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-p.stop:
-				return
-			case <-ticker.C:
-				if err := p.deleteExpired(); err != nil {
-					p.logger.Warn().Err(err).Msg("deleting expired keys failed; retried on the next tick")
-				}
-			}
-		}
-	})(context.Background())
-	return p
 }
 
-// Close stops the janitor. The store itself is closed by its owner.
-func (p *Pebble) Close() error {
-	p.stopOnce.Do(func() { close(p.stop) })
-	p.wg.Wait()
-	return nil
-}
+// Close is a no-op: the store itself is closed by its owner.
+func (p *Pebble) Close() error { return nil }
 
 func (p *Pebble) KB() *redisutil.KeyBuilder { return p.kb }
 
@@ -448,23 +420,43 @@ func (p *Pebble) Subscribe(_ context.Context, channels ...string) (Subscription,
 // Ping is the store's health: closed, or its last fsync failed.
 func (p *Pebble) Ping(context.Context) error { return p.store.Health() }
 
-// deleteExpired deletes the strings and sets past their expiry.
-// expiredChunk is how many keys the janitor deletes per hold of the lock.
+// expiredChunk is how many keys the sweep deletes per hold of the lock.
 const expiredChunk = 1000
+
+// Families the sweep reports to the store: strings, and sets with their
+// members (kvs and kvsx).
+const (
+	familyStrings = "kv_strings"
+	familySets    = "kv_sets"
+)
+
+// Sweep deletes the strings and sets whose TTL ran out at now (see
+// deleteExpired) and reports the families it deleted from. Its signature is
+// pebblestore.SweepFunc.
+func (p *Pebble) Sweep(now time.Time, held func(time.Duration)) ([]pebblestore.Swept, error) {
+	deleted, err := p.deleteExpired(now, held)
+	strings, sets := []byte(stringPrefix), []byte(setPrefix)
+	return []pebblestore.Swept{
+		{Family: familyStrings, Lower: strings, Upper: upperBound(strings), Keys: deleted[0]},
+		// kvs\x00 sorts right before kvsx\x00: one span holds both.
+		{Family: familySets, Lower: sets, Upper: upperBound([]byte(setMetaPrefix)), Keys: deleted[1]},
+	}, err
+}
 
 // deleteExpired deletes the strings and sets whose TTL ran out. It finds them
 // without the store's lock, which the relay publish path also takes, and holds
 // it only to delete, a chunk at a time, re-reading each key first: one written
-// again since the scan is kept.
-func (p *Pebble) deleteExpired() error {
-	now := p.now()
+// again since the scan is kept. It returns how many strings and sets it
+// deleted; held, when not nil, gets each chunk's hold of the lock.
+func (p *Pebble) deleteExpired(now time.Time, held func(time.Duration)) ([2]int, error) {
+	var deleted [2]int
 	bases := []string{stringPrefix, setMetaPrefix}
 	candidates := make([][][]byte, len(bases))
 	found := 0
 	for i, base := range bases {
 		keys, err := p.expiredKeys(base, now)
 		if err != nil {
-			return err
+			return deleted, err
 		}
 		candidates[i] = keys
 		found += len(keys)
@@ -476,12 +468,14 @@ func (p *Pebble) deleteExpired() error {
 		keys := candidates[i]
 		for start := 0; start < len(keys); start += expiredChunk {
 			end := min(start+expiredChunk, len(keys))
-			if err := p.deleteIfExpired(base, keys[start:end], now); err != nil {
-				return err
+			n, err := p.deleteIfExpired(base, keys[start:end], now, held)
+			deleted[i] += n
+			if err != nil {
+				return deleted, err
 			}
 		}
 	}
-	return nil
+	return deleted, nil
 }
 
 // expiredKeys lists the keys under base whose TTL ran out at now. Called
@@ -503,17 +497,23 @@ func (p *Pebble) expiredKeys(base string, now time.Time) ([][]byte, error) {
 }
 
 // deleteIfExpired deletes the keys still expired at now, and a set's members
-// with its meta.
-func (p *Pebble) deleteIfExpired(base string, keys [][]byte, now time.Time) error {
+// with its meta, and returns how many it deleted.
+func (p *Pebble) deleteIfExpired(base string, keys [][]byte, now time.Time, held func(time.Duration)) (int, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	start := time.Now()
+	defer func() {
+		p.mu.Unlock()
+		if held != nil {
+			held(time.Since(start))
+		}
+	}()
 	b := p.store.DB().NewBatch()
 	found := 0
 	for _, key := range keys {
 		raw, ok, err := p.raw(key)
 		if err != nil {
 			_ = b.Close()
-			return err
+			return 0, err
 		}
 		if !ok {
 			continue
@@ -529,9 +529,12 @@ func (p *Pebble) deleteIfExpired(base string, keys [][]byte, now time.Time) erro
 		}
 	}
 	if found == 0 {
-		return b.Close()
+		return 0, b.Close()
 	}
-	return p.store.Commit(b)
+	if err := p.store.Commit(b); err != nil {
+		return 0, err
+	}
+	return found, nil
 }
 
 // upperBound is the first key after every key that starts with prefix.

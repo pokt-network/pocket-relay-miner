@@ -49,6 +49,15 @@ type Config struct {
 	// FS replaces the filesystem; tests pass vfs.NewStrictMem to simulate a
 	// crash. Nil means the disk.
 	FS vfs.FS
+	// SweepInterval is how often the registered sweepers delete expired keys,
+	// once StartMaintenance runs. Zero means DefaultSweepInterval.
+	SweepInterval time.Duration
+	// CompactionInterval is how often the key families the sweepers deleted
+	// from are compacted. Zero means DefaultCompactionInterval.
+	CompactionInterval time.Duration
+	// ManualCompactionOff leaves the space of deleted keys to Pebble's own
+	// compactions, which may never reach it on a quiet store.
+	ManualCompactionOff bool
 }
 
 // Store is an open database.
@@ -84,6 +93,19 @@ type Store struct {
 
 	// synced, when not nil, receives after every periodic sync. Tests only.
 	synced chan struct{}
+
+	// maint sweeps expired keys and compacts what was swept (maintenance.go).
+	maint     *maintenance
+	maintMu   sync.Mutex
+	maintOnce sync.Once
+
+	// writeStalls and writeStallNanos count Pebble's write stalls: every
+	// commit, relay publishes included, waits while one lasts. stallStart is
+	// when the current one began, 0 when none. Pebble calls the listener
+	// under its own mutex, so it only touches atomics.
+	writeStalls     atomic.Int64
+	writeStallNanos atomic.Int64
+	stallStart      atomic.Int64
 }
 
 // Open opens or creates the database at cfg.Path and starts the periodic sync.
@@ -108,37 +130,42 @@ func Open(logger logging.Logger, cfg Config) (*Store, error) {
 
 	cache := pebble.NewCache(cacheBytes)
 	defer cache.Unref() // the DB holds its own reference
+	s := &Store{}
 	opts := &pebble.Options{
-		Cache:  cache,
-		FS:     wal,
-		Logger: pebbleLogger{logger: logger},
+		Cache:                    cache,
+		FS:                       wal,
+		Logger:                   pebbleLogger{logger: logger},
+		MaxConcurrentCompactions: func() int { return maxConcurrentCompactions },
+		EventListener: &pebble.EventListener{
+			WriteStallBegin: func(pebble.WriteStallBeginInfo) { s.writeStallBegin(time.Now()) },
+			WriteStallEnd:   func() { s.writeStallEnd(time.Now()) },
+		},
 	}
 	db, err := pebble.Open(cfg.Path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("pebblestore: open %s: %w", cfg.Path, err)
 	}
 
-	s := &Store{
-		db:     db,
-		wal:    wal,
-		fs:     fs,
-		path:   cfg.Path,
-		logger: logging.ForComponent(logger, "pebblestore"),
-		stop:   make(chan struct{}),
-		syncSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Namespace: "ha",
-			Subsystem: "standalone",
-			Name:      "wal_sync_duration_seconds",
-			Help:      "Duration of one fsync of the embedded store's write-ahead log: the periodic one and those asked for, failed ones included",
-			Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
-		}),
-		syncFailures: prometheus.NewCounter(prometheus.CounterOpts{
-			Namespace: "ha",
-			Subsystem: "standalone",
-			Name:      "wal_sync_failures_total",
-			Help:      "Fsyncs of the embedded store's write-ahead log that failed; until one succeeds, an OS crash can lose every batch committed since the last good one",
-		}),
-	}
+	s.db = db
+	s.wal = wal
+	s.fs = fs
+	s.path = cfg.Path
+	s.logger = logging.ForComponent(logger, "pebblestore")
+	s.stop = make(chan struct{})
+	s.maint = newMaintenance(cfg)
+	s.syncSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "ha",
+		Subsystem: "standalone",
+		Name:      "wal_sync_duration_seconds",
+		Help:      "Duration of one fsync of the embedded store's write-ahead log: the periodic one and those asked for, failed ones included",
+		Buckets:   []float64{0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+	})
+	s.syncFailures = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "ha",
+		Subsystem: "standalone",
+		Name:      "wal_sync_failures_total",
+		Help:      "Fsyncs of the embedded store's write-ahead log that failed; until one succeeds, an OS crash can lose every batch committed since the last good one",
+	})
 	s.wg.Add(1)
 	go logging.RecoverGoRoutine(s.logger, "pebblestore_sync", func(context.Context) {
 		defer s.wg.Done()
@@ -246,6 +273,19 @@ func (s *Store) Close() error {
 	return s.closeErr
 }
 
+// writeStallBegin and writeStallEnd count one write stall and how long it
+// lasted. Pebble calls them under its own mutex: atomics only.
+func (s *Store) writeStallBegin(now time.Time) {
+	s.writeStalls.Add(1)
+	s.stallStart.Store(now.UnixNano())
+}
+
+func (s *Store) writeStallEnd(now time.Time) {
+	if start := s.stallStart.Swap(0); start != 0 {
+		s.writeStallNanos.Add(now.UnixNano() - start)
+	}
+}
+
 // IfOpen runs fn and returns true while the store is open; once Close has
 // begun it returns false without running fn. Close waits for a running fn, so
 // fn may read the database. For readers that can run during shutdown, such as
@@ -268,6 +308,20 @@ func (s *Store) IfOpen(fn func()) bool {
 // (standalone mode).
 func (s *Store) Collector() prometheus.Collector {
 	c := &storeCollector{store: s}
+	c.own = append(s.maint.collectors(),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: "ha",
+			Subsystem: "standalone",
+			Name:      "store_write_stalls_total",
+			Help:      "Write stalls of the embedded store: Pebble delayed every commit, relay publishes included, until a flush or an L0 compaction caught up",
+		}, func() float64 { return float64(s.writeStalls.Load()) }),
+		prometheus.NewCounterFunc(prometheus.CounterOpts{
+			Namespace: "ha",
+			Subsystem: "standalone",
+			Name:      "store_write_stall_seconds_total",
+			Help:      "Time the embedded store's write stalls lasted, counted when each one ends",
+		}, func() float64 { return time.Duration(s.writeStallNanos.Load()).Seconds() }),
+	)
 	c.lsm = []prometheus.Collector{
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Namespace: "ha",
@@ -321,13 +375,18 @@ func (s *Store) Collector() prometheus.Collector {
 // own.
 type storeCollector struct {
 	store *Store
-	lsm   []prometheus.Collector
-	m     atomic.Pointer[pebble.Metrics]
+	// own are the store's in-process metrics, served open or closed.
+	own []prometheus.Collector
+	lsm []prometheus.Collector
+	m   atomic.Pointer[pebble.Metrics]
 }
 
 func (c *storeCollector) Describe(ch chan<- *prometheus.Desc) {
 	c.store.syncSeconds.Describe(ch)
 	c.store.syncFailures.Describe(ch)
+	for _, m := range c.own {
+		m.Describe(ch)
+	}
 	for _, m := range c.lsm {
 		m.Describe(ch)
 	}
@@ -336,6 +395,9 @@ func (c *storeCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *storeCollector) Collect(ch chan<- prometheus.Metric) {
 	c.store.syncSeconds.Collect(ch)
 	c.store.syncFailures.Collect(ch)
+	for _, m := range c.own {
+		m.Collect(ch)
+	}
 	// A closed store has no database to read: its families are left out of
 	// the scrape rather than reported as zero.
 	if !c.store.IfOpen(func() { c.m.Store(c.store.db.Metrics()) }) {

@@ -41,13 +41,10 @@ type PebbleStoreBackend struct {
 
 	mu    sync.Mutex
 	dedup *pebbleDeduplicator
-	// lastSweep is when sweepLocked last ran.
-	lastSweep time.Time
+	// beforeSweepChunk, when not nil, runs before each chunk of a sweep's
+	// deletes, after its scan, with b.mu released. Tests only.
+	beforeSweepChunk func()
 }
-
-// sweepInterval is how often a session scan also sweeps every supplier's
-// expired sessions and every session's expired dedup marks.
-const sweepInterval = time.Minute
 
 // NewPebbleStoreBackend returns the backend over store, with the relay queues
 // of broker. config supplies the session TTL, the block time and the consumer
@@ -344,13 +341,6 @@ func (s *pebbleSessionStore) scan(state SessionState) ([]*SessionSnapshot, error
 	if err := errors.Join(iter.Error(), iter.Close()); err != nil {
 		return nil, fmt.Errorf("failed to scan sessions: %w", err)
 	}
-	if now.Sub(s.b.lastSweep) >= sweepInterval {
-		if err := s.b.sweepLocked(now, s.ttl); err != nil {
-			s.b.logger.Warn().Err(err).Msg("failed to sweep expired sessions and dedup marks; retried on a later scan")
-		} else {
-			s.b.lastSweep = now
-		}
-	}
 	if len(expired) > 0 {
 		batch := s.b.store.DB().NewBatch()
 		for _, id := range expired {
@@ -521,61 +511,6 @@ func (s *pebbleSessionStore) Close() error {
 }
 
 var _ SessionStore = (*pebbleSessionStore)(nil)
-
-// sweepLocked deletes what Redis TTLs would have expired and no supplier's
-// scan reaches: the sessions of every supplier, including one no longer
-// served, the dedup marks of every session, including one with no snapshot,
-// and the session trees' expired records and nodes.
-func (b *PebbleStoreBackend) sweepLocked(now time.Time, ttl time.Duration) error {
-	batch := b.store.DB().NewBatch()
-	found := 0
-	sessions := []byte(pebbleSessionPrefix)
-	iter, err := b.store.DB().NewIter(&pebble.IterOptions{LowerBound: sessions, UpperBound: keyUpperBound(sessions)})
-	if err != nil {
-		_ = batch.Close()
-		return err
-	}
-	for valid := iter.First(); valid; valid = iter.Next() {
-		snap := &SessionSnapshot{}
-		if json.Unmarshal(iter.Value(), snap) != nil || snap.LastUpdatedAt.IsZero() || !snap.LastUpdatedAt.Add(ttl).Before(now) {
-			continue
-		}
-		_ = batch.Delete(append([]byte(nil), iter.Key()...), nil)
-		b.dedup.deleteSessionLocked(batch, snap.SessionID)
-		found++
-	}
-	if err := errors.Join(iter.Error(), iter.Close()); err != nil {
-		_ = batch.Close()
-		return err
-	}
-	smst, err := b.sweepSMSTLocked(batch, now)
-	if err != nil {
-		_ = batch.Close()
-		return err
-	}
-	found += smst
-	ttls := []byte(pebbleDedupTTLPrefix)
-	iter, err = b.store.DB().NewIter(&pebble.IterOptions{LowerBound: ttls, UpperBound: keyUpperBound(ttls)})
-	if err != nil {
-		_ = batch.Close()
-		return err
-	}
-	for valid := iter.First(); valid; valid = iter.Next() {
-		if v := iter.Value(); len(v) == 8 && int64(binary.BigEndian.Uint64(v)) > now.UnixMilli() {
-			continue
-		}
-		b.dedup.deleteSessionLocked(batch, string(iter.Key()[len(ttls):]))
-		found++
-	}
-	if err := errors.Join(iter.Error(), iter.Close()); err != nil {
-		_ = batch.Close()
-		return err
-	}
-	if found == 0 {
-		return batch.Close()
-	}
-	return b.store.Commit(batch)
-}
 
 // --- dedup ------------------------------------------------------------------
 
